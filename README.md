@@ -98,6 +98,33 @@ Save the token as `BCR_PUBLISH_TOKEN` in your repository or org, under _Settings
 Alternatively, create a GitHub Actions deployment [environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) and save the secret there, then set the name of the environment
 in the `environment` input of the reusable workflow.
 
+#### Alternative: use a GitHub App instead of a PAT
+
+To avoid storing a long-lived PAT, install a GitHub App on your `registry_fork` with "Contents: Read and write" permission,
+then pass its client ID and private key instead of `publish_token`. The workflow mints a short-lived installation token for
+each run using [actions/create-github-app-token](https://github.com/actions/create-github-app-token).
+
+```yaml
+jobs:
+  publish:
+    uses: bazel-contrib/publish-to-bcr/.github/workflows/publish.yaml@[version]
+    with:
+      tag_name: ${{ inputs.tag_name }}
+      registry_fork: my-org/bazel-central-registry
+      app_client_id: ${{ vars.BCR_BOT_CLIENT_ID }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    secrets:
+      app_private_key: ${{ secrets.BCR_BOT_PRIVATE_KEY }}
+```
+
+> [!NOTE]
+> The installation token only has access to the account that owns the fork, so it can push the entry branch but may not be
+> able to open the pull request against `bazelbuild/bazel-central-registry`. In that case set `open_pull_request: false` to
+> have the workflow print a URL for creating the pull request manually.
+
 ### 4. Consider whether to open the PR as a draft
 
 By default, pull requests are opened in draft mode. This is ideal for ruleset owners who host their repository in their personal account and use a personal access token. The BCR allows authors to click "Ready for review" as a way to approve the entry for merging, since GitHub does not allow an author to review their own pull request.
