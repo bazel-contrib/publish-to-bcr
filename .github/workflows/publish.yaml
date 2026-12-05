@@ -11,10 +11,17 @@
 #   attestations: write    # Needed to attest provenance
 #   contents: write        # Needed to upload release files
 #
-# The workflow additionally requires a Classic Personal Access Token (PAT) to be supplied in the `publish_token`
-# input. The PAT is necessary to push to your BCR fork as well as to open up a pull request against a registry.
-# At the moment, fine-grained PATs are not supported because they cannot open pull requests against public
-# repositories, although this is on GitHub's roadmap: https://github.com/github/roadmap/issues/600.
+# The workflow additionally requires credentials to push to your BCR fork and to open up a pull request against
+# a registry. Supply either:
+#
+# - a Classic Personal Access Token (PAT) in the `publish_token` secret. At the moment, fine-grained PATs are
+#   not supported because they cannot open pull requests against public repositories, although this is on
+#   GitHub's roadmap: https://github.com/github/roadmap/issues/600.
+# - the `app_client_id` input and `app_private_key` secret of a GitHub App installed on your BCR fork. A
+#   short-lived installation token is minted for each run, so no long-lived secret is needed beyond the
+#   app's private key. See https://github.com/actions/create-github-app-token.
+#
+# If both are supplied, the GitHub App token is used.
 #
 # The module repository must contain a .bcr folder containing Publish to BCR templates.
 # See https://github.com/bazel-contrib/publish-to-bcr/tree/main/templates.
@@ -133,6 +140,18 @@ on:
           directly passed to reusable workflows: https://github.com/actions/runner/issues/1490.
         required: false
         default: "" # Default to no environment
+      app_client_id:
+        description: |
+          Client ID of a GitHub App installed on the `registry_fork` repository. When set, the workflow mints
+          a short-lived installation token (scoped to the fork, with `contents: write`) using the
+          `app_private_key` secret and uses it instead of `publish_token`.
+
+          Note that an installation token for the fork cannot act on repositories owned by another account,
+          so the app must also be permitted to open pull requests against the `registry`, or `open_pull_request`
+          must be disabled so that the pull request is created manually.
+        required: false
+        type: string
+        default: ""
       download_default_release_artifacts:
         description: |
           Download the release archive and any release attestations uploaded as workflow run artifacts
@@ -166,9 +185,15 @@ on:
         type: string
     secrets:
       publish_token:
-        required: true
+        required: false
         description: |
           A Personal Access Token (PAT) used for pushing to a registry fork and opening up a pull request.
+          If a deployment environment is used, the secret will be referenced from the environment.
+          Required unless `app_client_id` and `app_private_key` are used instead.
+      app_private_key:
+        required: false
+        description: |
+          Private key of the GitHub App identified by the `app_client_id` input.
           If a deployment environment is used, the secret will be referenced from the environment.
     outputs:
       pr_number:
@@ -192,6 +217,22 @@ jobs:
       REGISTRY_FORK: ${{ inputs.registry_fork }}
       TAG_NAME: ${{ inputs.tag_name }}
     steps:
+    - name: Check credentials
+      env:
+        APP_CLIENT_ID: ${{ inputs.app_client_id }}
+        HAS_APP_PRIVATE_KEY: ${{ secrets.app_private_key != '' }}
+        HAS_PUBLISH_TOKEN: ${{ secrets.publish_token != '' }}
+      run: |
+        if [[ -n "${APP_CLIENT_ID}" ]]; then
+          if [[ "${HAS_APP_PRIVATE_KEY}" != true ]]; then
+            echo "::error::The app_client_id input requires the app_private_key secret."
+            exit 1
+          fi
+        elif [[ "${HAS_PUBLISH_TOKEN}" != true ]]; then
+          echo "::error::Provide either the publish_token secret or the app_client_id input with the app_private_key secret."
+          exit 1
+        fi
+
     - name: Checkout the module repository
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
@@ -375,6 +416,25 @@ jobs:
           local_artifacts/release_files
           local_artifacts/release_attestation_files
 
+    # Mint the token as late as possible since it is short-lived. It is revoked when the job ends.
+    - name: Get registry fork owner and name
+      id: fork
+      if: ${{ inputs.app_client_id != '' }}
+      run: |
+        echo "owner=${REGISTRY_FORK%%/*}" >> $GITHUB_OUTPUT
+        echo "name=${REGISTRY_FORK##*/}" >> $GITHUB_OUTPUT
+
+    - name: Create GitHub App token
+      id: app-token
+      if: ${{ inputs.app_client_id != '' }}
+      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+      with:
+        client-id: ${{ inputs.app_client_id }}
+        private-key: ${{ secrets.app_private_key }}
+        owner: ${{ steps.fork.outputs.owner }}
+        repositories: ${{ steps.fork.outputs.name }}
+        permission-contents: write
+
     - name: Push to fork
       id: push-to-fork
       working-directory: bazel-central-registry
@@ -387,7 +447,7 @@ jobs:
         COMMITTER_EMAIL: ${{ inputs.committer_email }}
         MODULE_NAMES: ${{ steps.create-final-entry.outputs.module-names }}
         SHORT_DESCRIPTION: ${{ steps.create-final-entry.outputs.short-description }}
-        PUBLISH_TOKEN: ${{ secrets.publish_token }}
+        PUBLISH_TOKEN: ${{ steps.app-token.outputs.token || secrets.publish_token }}
       run: |
         set -o errexit -o nounset -o pipefail
 
@@ -430,7 +490,7 @@ jobs:
         BRANCH: ${{ steps.push-to-fork.outputs.branch }}
         PR_TITLE: ${{ steps.pr-vars.outputs.title }}
         PR_BODY: ${{ steps.pr-vars.outputs.body }}
-        PUBLISH_TOKEN: ${{ secrets.publish_token }}
+        PUBLISH_TOKEN: ${{ steps.app-token.outputs.token || secrets.publish_token }}
       working-directory: bazel-central-registry
       run: |
         set -o errexit -o nounset -o pipefail
